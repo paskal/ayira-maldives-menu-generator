@@ -69,7 +69,7 @@ After the code runs, you’ll have:
 
 - When you push any change or at least once a day, GitHub Actions will run the `generate_menu.py` script, fetch your sheet, build `index.html`, and publish it to GitHub Pages.
 - Your live menu will appear at `https://<yourUserOrOrg>.github.io/<yourRepoName>/index.html` (or just `<yourRepoName>`/ if you set the default to `index.html`).
-- The workflow also creates an artifact each time it runs: **menu-qr.png** (a QR code pointing to the link).
+- A QR code pointing to the menu is published next to it at `https://<yourUserOrOrg>.github.io/<yourRepoName>/menu-qr.png`, ready to print. If the page uses a custom domain, add a repository variable `PAGE_URL` with its address ("Settings" → "Secrets and variables" → "Actions" → "Variables"), so the QR code points there.
 
 ### Converting an Existing JPG or PDF Menu to a Google Sheet
 
@@ -86,6 +86,7 @@ Then paste the text result into your Google Sheet (A–D) under the headers.
 - **Price changes**: Just edit them in the Google Sheet. Wait for the daily auto-run, or open the "Deploy Menu" workflow in the "Actions" tab and click "Run workflow" to rebuild the page now.
 - **Add new dishes**: Insert a new row in the Sheet with a Title, Price, Category, optional Description, and (optionally) “Insert → Image in cell” for Photo.
 - **Check the build logs**: In GitHub → “Actions” tab of your repo.
+- **If the build fails with "No dishes found"**: no row of the tab has both a title and a category, for example because the sheet was emptied or its columns were moved. The previous page stays up until the sheet is fixed.
 - **If the page stops updating**: GitHub can disable the "Deploy Menu" workflow after 60 days of repository inactivity; while it is disabled, neither the daily run nor a push updates the page. If the workflow page in the "Actions" tab shows that it is disabled, click "Enable workflow", then "Run workflow" to rebuild the page now.
 
 That’s it—enjoy your automated menu system!

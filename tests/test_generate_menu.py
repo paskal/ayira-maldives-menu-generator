@@ -276,3 +276,51 @@ def test_template_placeholders_are_all_filled():
     for name in placeholders:
         assert f'${name}' not in out
         assert f'${{{name}}}' not in out
+
+
+# --- page_url ----------------------------------------------------------------
+
+@pytest.mark.parametrize(('page', 'repository', 'expected'), [
+    ('', 'Paskal/ayira-maldives-menu-generator', 'https://paskal.github.io/ayira-maldives-menu-generator/'),
+    ('', 'paskal/Paskal.github.io', 'https://paskal.github.io/'),
+    (' https://menu.example.com/ ', 'paskal/menu', 'https://menu.example.com/'),
+    ('', '', ''),
+])
+def test_page_url(monkeypatch, page, repository, expected):
+    monkeypatch.setenv('PAGE_URL', page)
+    monkeypatch.setenv('GITHUB_REPOSITORY', repository)
+    assert gm.page_url() == expected
+
+
+# --- main --------------------------------------------------------------------
+
+@pytest.fixture
+def offline_main(monkeypatch, tmp_path):
+    """Run main() in an empty directory with the Google calls replaced by the returned rows."""
+    rows: list[dict] = []
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv('GITHUB_REPOSITORY', 'paskal/ayira-maldives-menu-generator')
+    monkeypatch.delenv('PAGE_URL', raising=False)
+    monkeypatch.setattr(gm, 'get_config', lambda: ('id', '', {}))
+    monkeypatch.setattr(gm, 'get_services', lambda creds: (None, None))
+    monkeypatch.setattr(gm, 'get_sheet_data', lambda sheets, sid, name: ('Sheet1', 'Menu', rows))
+    monkeypatch.setattr(gm, 'download_xlsx', lambda drive, sid: b'')
+    monkeypatch.setattr(gm, 'images_from_xlsx', lambda data, title: {})
+    return rows, tmp_path / 'generated'
+
+
+def test_main_publishes_page_and_qr_code(offline_main):
+    rows, out = offline_main
+    rows.append(row('Soup', '5', 'Starters'))
+    assert gm.main() == 0
+    assert 'Soup' in (out / 'index.html').read_text()
+    assert (out / 'menu-qr.png').read_bytes().startswith(b'\x89PNG')
+
+
+def test_main_fails_without_dishes_and_writes_nothing(offline_main, caplog):
+    rows, out = offline_main
+    rows.extend([row('Water', '1'), {}])
+    assert gm.main() == 1
+    assert not (out / 'index.html').exists()
+    assert not (out / 'menu-qr.png').exists()
+    assert "No dishes found in tab 'Sheet1'" in caplog.text

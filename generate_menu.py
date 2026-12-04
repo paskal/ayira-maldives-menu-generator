@@ -13,6 +13,7 @@ import zipfile
 
 import google.oauth2.service_account
 import googleapiclient.discovery
+import segno
 from googleapiclient.http import MediaIoBaseDownload
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
@@ -20,6 +21,8 @@ logger = logging.getLogger(__name__)
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_LOGO_PATH = os.path.join(SCRIPT_DIR, 'default_logo.txt')
+OUTPUT_DIR = 'generated'
+QR_FILE = 'menu-qr.png'
 
 
 def load_default_logo() -> str:
@@ -85,7 +88,30 @@ def load_template() -> string.Template:
 
 def ensure_directories() -> None:
     """Create necessary directories if they don't exist."""
-    os.makedirs('generated', exist_ok=True)
+    os.makedirs(OUTPUT_DIR, exist_ok=True)
+
+
+def page_url() -> str:
+    """Return the address of the published page, or an empty string when it is unknown.
+
+    PAGE_URL wins when set. Otherwise the address is the default GitHub Pages one
+    for GITHUB_REPOSITORY, which GitHub Actions sets.
+    """
+    url = os.environ.get('PAGE_URL', '').strip()
+    if url:
+        return url
+    owner, _, name = os.environ.get('GITHUB_REPOSITORY', '').partition('/')
+    if not owner or not name:
+        return ''
+    owner = owner.lower()
+    if name.lower() == f'{owner}.github.io':
+        return f'https://{owner}.github.io/'
+    return f'https://{owner}.github.io/{name}/'
+
+
+def write_qr(url: str, path: str) -> None:
+    """Write a PNG QR code for the URL, large enough to print."""
+    segno.make_qr(url, error='m').save(path, kind='png', scale=10, border=4)
 
 
 def get_cell_value(cell: Cell) -> str:
@@ -414,12 +440,23 @@ def main() -> int:
         menu = process_menu_items(products_data, image_map)
         total_items = sum(len(items) for items in menu.values())
         logger.info(f"Processed {total_items} menu items in {len(menu)} categories")
+        if total_items == 0:
+            # Publishing now would replace the live menu with an empty page
+            logger.error(f"No dishes found in tab '{sheet_title}': each dish needs a title and a category")
+            return 1
 
         generated_html = generate_html(template, menu, menu_title, logo_src)
 
-        with open('generated/index.html', 'w', encoding='utf-8') as f:
+        with open(os.path.join(OUTPUT_DIR, 'index.html'), 'w', encoding='utf-8') as f:
             f.write(generated_html)
         logger.info("Generated index.html successfully")
+
+        url = page_url()
+        if url:
+            write_qr(url, os.path.join(OUTPUT_DIR, QR_FILE))
+            logger.info(f"Generated {QR_FILE} for {url}")
+        else:
+            logger.warning(f"Neither PAGE_URL nor GITHUB_REPOSITORY is set, skipping {QR_FILE}")
 
         return 0
 
