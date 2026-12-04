@@ -39,6 +39,7 @@ jobs:
           SPREADSHEET_ID: ${{ secrets.SPREADSHEET_ID }}
           SHEET_NAME: ${{ secrets.SHEET_NAME }}
           GCP_CREDS_JSON: ${{ secrets.GCP_CREDS_JSON }}
+          PAGE_URL: ${{ vars.PAGE_URL }}
         run: python generate_menu.py
 
       - name: Upload generated site
@@ -55,27 +56,7 @@ jobs:
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
-    outputs:
-      page_url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v5
-
-  generate-qr:
-    needs: deploy-pages
-    runs-on: ubuntu-latest
-    steps:
-      - name: Generate QR Code
-        env:
-          PAGE_URL: ${{ needs.deploy-pages.outputs.page_url }}
-        run: |
-          sudo apt-get update && sudo apt-get install -y qrencode
-          mkdir -p build
-          qrencode -o build/menu-qr.png "$PAGE_URL"
-
-      - name: Upload QR
-        uses: actions/upload-artifact@v7
-        with:
-          name: menu-qr
-          path: build/*
