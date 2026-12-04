@@ -34,12 +34,23 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
+      - name: Build CSS
+        env:
+          TAILWIND_VERSION: v3.4.17
+          TAILWIND_SHA256: 7d24f7fa191d2193b78cd5f5a42a6093e14409521908529f42d80b11fde1f1d4
+        run: |
+          curl -fsSL -o tailwindcss "https://github.com/tailwindlabs/tailwindcss/releases/download/${TAILWIND_VERSION}/tailwindcss-linux-x64"
+          echo "${TAILWIND_SHA256}  tailwindcss" | sha256sum -c -
+          chmod +x tailwindcss
+          ./tailwindcss -c tailwind.config.js -i tailwind.css -o build/tailwind.css --minify
+
       - name: Generate Menu
         env:
           SPREADSHEET_ID: ${{ secrets.SPREADSHEET_ID }}
           SHEET_NAME: ${{ secrets.SHEET_NAME }}
           GCP_CREDS_JSON: ${{ secrets.GCP_CREDS_JSON }}
           PAGE_URL: ${{ vars.PAGE_URL }}
+          TAILWIND_CSS: build/tailwind.css
         run: python generate_menu.py
 
       - name: Upload generated site

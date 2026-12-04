@@ -93,18 +93,35 @@ def data_uri(mime: str, payload: bytes) -> str:
     return f'data:image/{mime};base64,{base64.b64encode(payload).decode("ascii")}'
 
 
+def test_default_logo_decodes_to_an_image():
+    ext, data = gm.image_from_data_uri(gm.load_default_logo())
+    assert ext == 'jpg'
+    assert data.startswith(b'\xff\xd8\xff')
+
+
+@pytest.mark.parametrize(('uri', 'expected'), [
+    (data_uri('jpeg', JPG_BYTES), ('jpg', JPG_BYTES)),
+    (data_uri('png', PNG_BYTES), ('png', PNG_BYTES)),
+    ('', None),
+    ('https://example.com/logo.png', None),
+    ('data:image/png;base64,not base64!', None),
+])
+def test_image_from_data_uri(uri, expected):
+    assert gm.image_from_data_uri(uri) == expected
+
+
 # --- images_from_xlsx --------------------------------------------------------
 
 def test_images_come_from_the_selected_tab():
     images = gm.images_from_xlsx(build_xlsx(), 'Food menu')
     assert images == {
-        (1, 6): data_uri('png', PNG_BYTES),
-        (3, 4): data_uri('jpeg', JPG_BYTES),
+        (1, 6): ('png', PNG_BYTES),
+        (3, 4): ('jpg', JPG_BYTES),
     }
 
 
 def test_empty_tab_title_selects_the_first_tab(caplog):
-    assert gm.images_from_xlsx(build_xlsx(), '') == {(1, 4): data_uri('jpeg', JPG_BYTES)}
+    assert gm.images_from_xlsx(build_xlsx(), '') == {(1, 4): ('jpg', JPG_BYTES)}
     assert caplog.records == []
 
 
@@ -126,7 +143,7 @@ def test_tab_without_drawing_gets_no_images_from_another_tab():
     with zipfile.ZipFile(buf, 'w') as zf:
         for name, data in files.items():
             zf.writestr(name, data)
-    assert gm.images_from_xlsx(buf.getvalue(), 'Drinks') == {(1, 4): data_uri('jpeg', JPG_BYTES)}
+    assert gm.images_from_xlsx(buf.getvalue(), 'Drinks') == {(1, 4): ('jpg', JPG_BYTES)}
     assert gm.images_from_xlsx(buf.getvalue(), 'Food menu') == {}
 
 
@@ -272,7 +289,7 @@ def test_template_placeholders_are_all_filled():
         for m in string.Template.pattern.finditer((ROOT / 'template.html').read_text())
         if m.group('named') or m.group('braced')
     }
-    assert placeholders == {'title', 'logo_src', 'categories', 'menu_items'}
+    assert placeholders == {'title', 'meta', 'styles', 'logo_src', 'categories', 'menu_items'}
     for name in placeholders:
         assert f'${name}' not in out
         assert f'${{{name}}}' not in out
@@ -301,6 +318,7 @@ def offline_main(monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv('GITHUB_REPOSITORY', 'paskal/ayira-maldives-menu-generator')
     monkeypatch.delenv('PAGE_URL', raising=False)
+    monkeypatch.delenv('TAILWIND_CSS', raising=False)
     monkeypatch.setattr(gm, 'get_config', lambda: ('id', '', {}))
     monkeypatch.setattr(gm, 'get_services', lambda creds: (None, None))
     monkeypatch.setattr(gm, 'get_sheet_data', lambda sheets, sid, name: ('Sheet1', 'Menu', rows))
@@ -317,10 +335,89 @@ def test_main_publishes_page_and_qr_code(offline_main):
     assert (out / 'menu-qr.png').read_bytes().startswith(b'\x89PNG')
 
 
+def test_main_writes_photos_and_logo_as_files(offline_main, monkeypatch):
+    rows, out = offline_main
+    rows.extend([row('Soup', '5', 'Starters'), row('Fish', '12', 'Mains'), row('Draft', '1')])
+    # The photo on the skipped third row must not be published
+    images = {(2, 4): ('jpg', JPG_BYTES), (1, 6): ('png', PNG_BYTES), (3, 4): ('gif', b'GIF89a-draft')}
+    monkeypatch.setattr(gm, 'images_from_xlsx', lambda data, title: images)
+    (out / 'images').mkdir(parents=True)
+    (out / 'images' / 'stale.jpg').write_bytes(b'old')
+    assert gm.main() == 0
+
+    page = (out / 'index.html').read_text()
+    photo, logo = gm.image_path(images[(2, 4)]), gm.image_path(images[(1, 6)])
+    assert (out / photo).read_bytes() == JPG_BYTES
+    assert (out / logo).read_bytes() == PNG_BYTES
+    assert sorted(p.name for p in (out / 'images').iterdir()) == sorted([Path(photo).name, Path(logo).name])
+    assert 'data:image' not in page
+    assert f'src="{photo}"\n                      alt="Fish"\n                      loading="lazy"' in page
+    assert f'id="logo_img"\n        src="{logo}"' in page
+    assert f'<link rel="icon" href="{logo}" />' in page
+    assert '<meta property="og:title" content="Menu" />' in page
+    assert '<meta property="og:url" content="https://paskal.github.io/ayira-maldives-menu-generator/" />' in page
+    assert f'<meta property="og:image" content="https://paskal.github.io/ayira-maldives-menu-generator/{logo}" />' in page
+
+
+def test_main_uses_the_default_logo_without_one_in_the_sheet(offline_main):
+    rows, out = offline_main
+    rows.append(row('Soup', '5', 'Starters'))
+    assert gm.main() == 0
+    logo = gm.image_path(gm.image_from_data_uri(gm.load_default_logo()))
+    assert (out / logo).exists()
+    assert f'src="{logo}"' in (out / 'index.html').read_text()
+
+
+def test_main_inlines_compiled_css(offline_main, monkeypatch, tmp_path):
+    rows, out = offline_main
+    rows.append(row('Soup', '5', 'Starters'))
+    css = tmp_path / 'tailwind.css'
+    css.write_text('.h-24{height:6rem}')
+    monkeypatch.setenv('TAILWIND_CSS', str(css))
+    assert gm.main() == 0
+    page = (out / 'index.html').read_text()
+    assert '<style>\n.h-24{height:6rem}\n</style>' in page
+    assert 'cdn.tailwindcss.com' not in page
+
+
+def test_main_uses_cdn_without_compiled_css(offline_main, monkeypatch):
+    rows, out = offline_main
+    rows.append(row('Soup', '5', 'Starters'))
+    monkeypatch.delenv('TAILWIND_CSS', raising=False)
+    assert gm.main() == 0
+    assert gm.CDN_STYLES in (out / 'index.html').read_text()
+
+
+def test_main_fails_when_compiled_css_is_missing(offline_main, monkeypatch, tmp_path):
+    rows, out = offline_main
+    rows.append(row('Soup', '5', 'Starters'))
+    monkeypatch.setenv('TAILWIND_CSS', str(tmp_path / 'missing.css'))
+    assert gm.main() == 1
+    assert not (out / 'index.html').exists()
+
+
+def test_page_without_address_has_no_absolute_links():
+    page = gm.generate_html(gm.load_template(), {'Mains': [item()]}, 'Menu', 'images/logo.png')
+    assert '<meta property="og:title" content="Menu" />' in page
+    assert 'og:url' not in page
+    assert 'og:image' not in page
+
+
 def test_main_fails_without_dishes_and_writes_nothing(offline_main, caplog):
     rows, out = offline_main
     rows.extend([row('Water', '1'), {}])
     assert gm.main() == 1
-    assert not (out / 'index.html').exists()
-    assert not (out / 'menu-qr.png').exists()
+    assert not out.exists()
     assert "No dishes found in tab 'Sheet1'" in caplog.text
+
+
+@pytest.mark.parametrize(('base', 'expected'), [
+    ('https://paskal.github.io/menu/', 'https://paskal.github.io/menu/images/a.jpg'),
+    ('https://menu.example.com', 'https://menu.example.com/images/a.jpg'),
+    ('https://example.com/menu', 'https://example.com/menu/images/a.jpg'),
+    ('https://example.com/menu/index.html', 'https://example.com/menu/images/a.jpg'),
+    ('https://example.com/menu?utm_source=qr', 'https://example.com/menu/images/a.jpg'),
+    ('https://example.com/menu/#dinner', 'https://example.com/menu/images/a.jpg'),
+])
+def test_absolute_url(base, expected):
+    assert gm.absolute_url(base, 'images/a.jpg') == expected

@@ -1,14 +1,17 @@
 import base64
+import hashlib
 import html
 import io
 import json
 import logging
 import os
 import posixpath
+import shutil
 import string
 import sys
 import typing
 import xml.etree.ElementTree as ET
+import urllib.parse
 import zipfile
 
 import google.oauth2.service_account
@@ -22,7 +25,9 @@ logger = logging.getLogger(__name__)
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_LOGO_PATH = os.path.join(SCRIPT_DIR, 'default_logo.txt')
 OUTPUT_DIR = 'generated'
+IMAGES_DIR = 'images'
 QR_FILE = 'menu-qr.png'
+CDN_STYLES = '<script src="https://cdn.tailwindcss.com"></script>'
 
 
 def load_default_logo() -> str:
@@ -54,7 +59,9 @@ class RowData(typing.TypedDict):
 
 
 MenuData = dict[str, list[MenuItem]]
-ImageMap = dict[tuple[int, int], str]
+# File extension and bytes of an image
+Image = tuple[str, bytes]
+ImageMap = dict[tuple[int, int], Image]
 
 
 def get_config() -> tuple[str, str, dict[str, typing.Any]]:
@@ -87,8 +94,9 @@ def load_template() -> string.Template:
 
 
 def ensure_directories() -> None:
-    """Create necessary directories if they don't exist."""
-    os.makedirs(OUTPUT_DIR, exist_ok=True)
+    """Create the output directories, dropping images left by an earlier run."""
+    shutil.rmtree(os.path.join(OUTPUT_DIR, IMAGES_DIR), ignore_errors=True)
+    os.makedirs(os.path.join(OUTPUT_DIR, IMAGES_DIR), exist_ok=True)
 
 
 def page_url() -> str:
@@ -159,7 +167,8 @@ XLSX_NS = {
 }
 REL_NS = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships'
 PKG_REL_NS = 'http://schemas.openxmlformats.org/package/2006/relationships'
-IMAGE_MIME = {'jpg': 'jpeg', 'jpeg': 'jpeg', 'png': 'png', 'gif': 'gif', 'webp': 'webp'}
+# Extension of the saved file for each extension found in the XLSX; anything else is saved as JPEG
+IMAGE_EXT = {'jpg': 'jpg', 'jpeg': 'jpg', 'png': 'png', 'gif': 'gif', 'webp': 'webp'}
 
 
 def read_rels(zf: zipfile.ZipFile, part: str) -> dict[str, tuple[str, str]]:
@@ -229,12 +238,55 @@ def images_from_xlsx(data: bytes, sheet_title: str) -> ImageMap:
                 if not rel or rel[1] not in zf.namelist():
                     continue
                 image_file = rel[1]
-                mime = IMAGE_MIME.get(image_file.rsplit('.', 1)[-1].lower(), 'jpeg')
-                b64 = base64.b64encode(zf.read(image_file)).decode('ascii')
+                ext = IMAGE_EXT.get(image_file.rsplit('.', 1)[-1].lower(), 'jpg')
                 row, col = int(row_elem.text or '0'), int(col_elem.text or '0')
-                image_map[(row, col)] = f"data:image/{mime};base64,{b64}"
+                image_map[(row, col)] = (ext, zf.read(image_file))
 
     return image_map
+
+
+def image_from_data_uri(uri: str) -> Image | None:
+    """Decode a base64 image data URI, such as the default logo."""
+    header, sep, payload = uri.partition(',')
+    if not sep or not header.startswith('data:image/') or not header.endswith(';base64'):
+        return None
+    subtype = header[len('data:image/'):-len(';base64')].lower()
+    try:
+        return IMAGE_EXT.get(subtype, 'jpg'), base64.b64decode(payload, validate=True)
+    except ValueError:
+        return None
+
+
+def image_path(image: Image) -> str:
+    """Return the path of an image relative to the page, named after its content."""
+    ext, data = image
+    return f'{IMAGES_DIR}/{hashlib.sha256(data).hexdigest()[:16]}.{ext}'
+
+
+def write_images(images: typing.Iterable[Image], out_dir: str) -> None:
+    """Write images to the paths image_path() gives them."""
+    for image in images:
+        with open(os.path.join(out_dir, image_path(image)), 'wb') as f:
+            f.write(image[1])
+
+
+def load_styles(css_path: str) -> str:
+    """Return the page styles: the compiled CSS inlined, or the Tailwind CDN script without a CSS file."""
+    if not css_path:
+        logger.warning("TAILWIND_CSS is not set, styling the page with the Tailwind CDN script")
+        return CDN_STYLES
+    with open(css_path, encoding='utf-8') as f:
+        return f'<style>\n{f.read()}\n</style>'
+
+
+def absolute_url(base: str, path: str) -> str:
+    """Resolve a path relative to the page against its address, which may name a folder or a file."""
+    parts = urllib.parse.urlsplit(base)
+    folder = parts.path
+    last = folder.rsplit('/', 1)[-1]
+    if last and '.' not in last:
+        folder += '/'
+    return urllib.parse.urljoin(urllib.parse.urlunsplit((parts.scheme, parts.netloc, folder, '', '')), path)
 
 
 def sheet_ranges(sheet_name: str) -> list[str]:
@@ -277,8 +329,8 @@ def get_sheet_data(
     return sheet_title, menu_title, rows
 
 
-def process_menu_items(values: list[RowData], image_map: ImageMap) -> MenuData:
-    """Process menu items and map embedded images."""
+def process_menu_items(values: list[RowData], image_srcs: dict[tuple[int, int], str]) -> MenuData:
+    """Process menu items and attach the address of each row's photo."""
     menu: MenuData = {}
 
     for row_idx, row in enumerate(values):
@@ -295,7 +347,7 @@ def process_menu_items(values: list[RowData], image_map: ImageMap) -> MenuData:
 
         # Image map uses (row, col) where row is 1-indexed from XLSX (row 1 = sheet row 2)
         # Data starts at row 2, so row_idx 0 corresponds to XLSX row 1
-        image_src = image_map.get((row_idx + 1, 4), "")
+        image_src = image_srcs.get((row_idx + 1, 4), "")
 
         if category not in menu:
             menu[category] = []
@@ -315,9 +367,21 @@ def generate_html(
     menu_data: MenuData,
     title: str,
     logo_src: str,
+    styles: str = CDN_STYLES,
+    url: str = '',
 ) -> str:
     """Generate HTML from menu data with proper escaping."""
     escaped_title = html.escape(title)
+    meta_tags = [
+        '<meta property="og:type" content="website" />',
+        f'<meta property="og:title" content="{escaped_title}" />',
+    ]
+    if url:
+        meta_tags.append(f'<meta property="og:url" content="{html.escape(url)}" />')
+        if logo_src:
+            meta_tags.append(f'<meta property="og:image" content="{html.escape(absolute_url(url, logo_src))}" />')
+    if logo_src:
+        meta_tags.append(f'<link rel="icon" href="{html.escape(logo_src)}" />')
     # Generate "All" button plus category buttons (all same style, no active state)
     btn_class = "px-3 py-1 text-sm rounded-full bg-gray-200 dark:bg-gray-700 hover:bg-indigo-600 hover:text-white"
     categories_html = f'''<button onclick="selectCategory('')" class="{btn_class}">All</button>'''
@@ -354,6 +418,7 @@ def generate_html(
                       class="h-48 md:h-64 w-48 md:w-64 bg-gray-50 rounded-lg dark:bg-gray-800 object-cover"
                       src="{escaped_image_src}"
                       alt="{title_text}"
+                      loading="lazy"
                     />
                   </div>
                 '''
@@ -398,6 +463,8 @@ def generate_html(
     escaped_logo_src = html.escape(logo_src)
     return template.safe_substitute(
         title=escaped_title,
+        meta='\n  '.join(meta_tags),
+        styles=styles,
         logo_src=escaped_logo_src,
         categories=categories_html,
         menu_items=menu_items_html,
@@ -415,16 +482,13 @@ def main() -> int:
 
     try:
         template = load_template()
-        logger.info("Template loaded successfully")
-    except FileNotFoundError:
-        logger.error("Template file 'template.html' not found")
-        return 1
+        styles = load_styles(os.environ.get('TAILWIND_CSS', '').strip())
+        logger.info("Template and styles loaded successfully")
     except OSError as e:
-        logger.error(f"Failed to read template: {e}")
+        logger.error(f"Failed to read the template or the styles: {e}")
         return 1
 
     try:
-        ensure_directories()
         sheets_service, drive_service = get_services(gcp_creds)
         logger.info("Google services initialized")
 
@@ -434,10 +498,8 @@ def main() -> int:
         image_map = images_from_xlsx(download_xlsx(drive_service, spreadsheet_id), sheet_title)
         logger.info(f"Extracted {len(image_map)} images from the tab")
 
-        # Logo is at G2 which is (row=1, col=6) in 0-indexed XLSX coordinates
-        logo_src = image_map.get((1, 6), "") or load_default_logo()
-
-        menu = process_menu_items(products_data, image_map)
+        photos = {image_path(image): image for image in image_map.values()}
+        menu = process_menu_items(products_data, {pos: image_path(image) for pos, image in image_map.items()})
         total_items = sum(len(items) for items in menu.values())
         logger.info(f"Processed {total_items} menu items in {len(menu)} categories")
         if total_items == 0:
@@ -445,13 +507,22 @@ def main() -> int:
             logger.error(f"No dishes found in tab '{sheet_title}': each dish needs a title and a category")
             return 1
 
-        generated_html = generate_html(template, menu, menu_title, logo_src)
+        # Logo is at G2 which is (row=1, col=6) in 0-indexed XLSX coordinates
+        logo = image_map.get((1, 6)) or image_from_data_uri(load_default_logo())
+        logo_src = image_path(logo) if logo else ''
+
+        # Only what the page shows is published: a photo on a skipped row stays private
+        used = [photos[item['image_src']] for items in menu.values() for item in items if item['image_src']]
+        ensure_directories()
+        write_images([*used, *([logo] if logo else [])], OUTPUT_DIR)
+
+        url = page_url()
+        generated_html = generate_html(template, menu, menu_title, logo_src, styles, url)
 
         with open(os.path.join(OUTPUT_DIR, 'index.html'), 'w', encoding='utf-8') as f:
             f.write(generated_html)
-        logger.info("Generated index.html successfully")
+        logger.info(f"Generated index.html with {len(used)} photos")
 
-        url = page_url()
         if url:
             write_qr(url, os.path.join(OUTPUT_DIR, QR_FILE))
             logger.info(f"Generated {QR_FILE} for {url}")
